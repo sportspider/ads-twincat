@@ -42,7 +42,7 @@ Home Assistant custom integration for Beckhoff TwinCAT devices using the ADS (Au
 2. Search for "ADS TwinCAT"
 3. Enter your TwinCAT device connection details:
    - **Device/Net ID**: The AMS Net ID of your TwinCAT device (e.g., `1.2.3.4.5.6`)
-   - **Port**: The ADS port (default: 48898 for TwinCAT 3)
+   - **Port**: Use the PLC runtime AMS port (851 for the first TwinCAT 3 PLC). TCP 48898 is the router transport port.
    - **IP Address**: (Optional) The IP address of the TwinCAT device
 
 4. After the integration is set up, you can add entities through the integration options.
@@ -54,7 +54,7 @@ You can also configure the integration via `configuration.yaml`:
 ```yaml
 ads_twincat:
   device: "1.2.3.4.5.6"
-  port: 48898
+  port: 851
   ip_address: "192.168.1.100"  # Optional
 ```
 
@@ -105,6 +105,44 @@ data:
 - ADS route configured between Home Assistant and the TwinCAT device
 - The `pyads` Python library (automatically installed)
 
+## Recovery after PLC programming
+
+The integration checks for RUN every five seconds. A failed check marks entities
+unavailable. The hub retries after 1, 2, 4, 8, 16, 32 and then 60 seconds.
+Network timeouts and cleanup add to these intervals. If the PLC is down at
+initial setup, Home Assistant schedules the next setup attempt.
+
+When the PLC returns, the hub subscribes again by symbol name and reads each
+current value. It never replays writes. A missing symbol is retried separately.
+Invalid notifications trigger a new registration on the next health check.
+Every 30 seconds the hub also compares the last value with a direct read per
+subscription. This detects missed changes when the PLC stayed in RUN or a
+short restart fell between checks. A silent subscription loss can remain
+undetected until the value changes.
+
+### Verify an update
+
+1. Back up the existing custom component. Replace the `custom_components/ads_twincat`
+   directory and restart Home Assistant. Existing entries keep their configured port.
+2. On the ADS TwinCAT integration entry, download diagnostics. Look for
+   `connected: true`, `last_ads_state: 5` and matching `subscriptions_active`
+   and `subscriptions_requested` counts. A cover with multiple inputs can have
+   multiple subscriptions.
+3. After the next planned PLC download, check the values against TwinCAT.
+   Verify that a subsequent input change also reaches Home Assistant.
+   A detected outage increments `recoveries`. A repaired individual notification
+   increments `invalidations`. A normal online change can leave both unchanged.
+4. To roll back, restore the previous component folder and restart Home Assistant.
+
+The integration contributes only aggregate counters and status codes to the
+diagnostic report. Review the surrounding Home Assistant metadata before sharing.
+
+### Tests
+
+Install the version of pyads in `manifest.json` in a Linux test environment.
+Run `python -m unittest discover -s tests -v`. The suite uses a minimal HA
+lifecycle double and a local pyads test server on 127.0.0.1 TCP port 48898.
+
 ## Troubleshooting
 
 ### Connection Issues
@@ -112,7 +150,7 @@ data:
 1. Ensure an ADS route is configured on your TwinCAT device pointing to your Home Assistant instance
 2. Verify the AMS Net ID and port are correct
 3. Check that the TwinCAT runtime is running
-4. Ensure no firewall is blocking the ADS ports (default: 48898)
+4. Check the ADS router connection on your local network (TCP 48898).
 
 ### Variable Access
 

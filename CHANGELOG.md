@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.9.1
+
+- Check PLC RUN state, mark entities unavailable on disconnect and retry with backoff.
+- Restore ADS notifications and refresh values after reconnect without replaying commands.
+- Repair invalid or stale subscriptions and isolate missing symbols.
+- Add connection diagnostics and recovery tests, including a TCP loopback test.
+- Default new TwinCAT 3 connections to AMS port 851. Keep existing settings.
+
 ## [0.9.0] - 2026-02-12
 
 ### Added

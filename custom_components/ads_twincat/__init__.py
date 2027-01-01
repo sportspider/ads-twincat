@@ -109,19 +109,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Initialize hub with connection monitoring
     ads_hub = AdsHub(client, hass)
 
-    # Check if connected
-    if not ads_hub.connected:
-        # Try to connect one more time before giving up
-        connected = await hass.async_add_executor_job(ads_hub.check_connection)
-        if not connected:
-            raise ConfigEntryNotReady(f"Could not connect to ADS device {net_id}")
+    if not await hass.async_add_executor_job(ads_hub.check_connection):
+        await ads_hub.async_stop()
+        raise ConfigEntryNotReady(f"ADS device {net_id} unavailable or not in RUN")
 
     # Store hub in hass data
     hass.data[DATA_ADS] = ads_hub
 
     # Register shutdown handler
     entry.async_on_unload(
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, ads_hub.shutdown)
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, ads_hub.async_stop)
     )
 
     # Register service
@@ -142,20 +139,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         schema=SCHEMA_SERVICE_WRITE_DATA_BY_NAME,
     )
 
-    # Forward setup to platforms based on configured entities
-    entities = entry.options.get("entities", [])
-    platforms_to_load = set()
-
-    for entity_config in entities:
-        entity_type = entity_config.get("type")
-        if entity_type:
-            platforms_to_load.add(entity_type)
-
-    # Always load platforms even if no entities configured yet (for future additions)
-    # This allows the platforms to set up async_setup_entry which can be called later
     all_platforms = ["switch", "light", "sensor", "binary_sensor", "cover"]
-
-    await hass.config_entries.async_forward_entry_setups(entry, all_platforms)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, all_platforms)
+    except BaseException:
+        await ads_hub.async_stop()
+        hass.data.pop(DATA_ADS, None)
+        hass.services.async_remove(DOMAIN, SERVICE_WRITE_DATA_BY_NAME)
+        raise
+    ads_hub.start()
 
     # Register update listener to handle options changes
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -178,7 +170,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ads_hub: AdsHub = hass.data.get(DATA_ADS)
 
         if ads_hub:
-            await hass.async_add_executor_job(ads_hub.shutdown)
+            await ads_hub.async_stop()
             hass.data.pop(DATA_ADS, None)
 
         # Remove service if this is the last entry

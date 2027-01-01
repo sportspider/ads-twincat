@@ -18,7 +18,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
-from .const import CONF_ADS_VAR, DATA_ADS
+from .const import CONF_ADS_VAR, DATA_ADS, STATE_KEY_STATE
 from .entity import AdsEntity
 from .hub import AdsHub
 
@@ -67,20 +67,21 @@ class AdsValve(AdsEntity, ValveEntity):
         super().__init__(ads_hub, name, ads_var)
         self._attr_device_class = device_class
         self._attr_reports_position = False
-        self._attr_is_closed = True
 
     async def async_added_to_hass(self) -> None:
         """Register device notification."""
+        await super().async_added_to_hass()
         await self.async_initialize_device(self._ads_var, pyads.PLCTYPE_BOOL)
+
+    @property
+    def is_closed(self) -> bool | None:
+        value = self._state_dict[STATE_KEY_STATE]
+        return None if value is None else not value
 
     def open_valve(self, **kwargs) -> None:
         """Open the valve."""
-        result = self._ads_hub.write_by_name(self._ads_var, True, pyads.PLCTYPE_BOOL)
-        if result is not None:
-            self._attr_is_closed = False
+        self._ads_hub.write_by_name(self._ads_var, True, pyads.PLCTYPE_BOOL)
 
     def close_valve(self, **kwargs) -> None:
         """Close the valve."""
-        result = self._ads_hub.write_by_name(self._ads_var, False, pyads.PLCTYPE_BOOL)
-        if result is not None:
-            self._attr_is_closed = True
+        self._ads_hub.write_by_name(self._ads_var, False, pyads.PLCTYPE_BOOL)

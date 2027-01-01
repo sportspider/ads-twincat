@@ -1,291 +1,347 @@
-"""Support for Automation Device Specification (ADS) - TwinCAT."""
+"""ADS connection, monitored subscriptions and recovery for TwinCAT."""
 
-import asyncio
-from collections import namedtuple
+from __future__ import annotations
+
 from collections.abc import Callable
 import ctypes
+from dataclasses import dataclass
 import logging
 import struct
 import threading
+from time import monotonic
+from typing import Any
 
 import pyads
 
-from .const import CONNECTION_RETRY_INTERVAL
+from .const import CONNECTION_RETRY_INTERVAL, HEALTH_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
+# A removed/renamed symbol must not disconnect unrelated entities.
+_SYMBOL_ERRORS = {1794, 1795, 1796, 1797, 1808, 1809, 1812, 1826, 1827}
+_IO_ERRORS = (pyads.ADSError, OSError)
+_VERIFY_INTERVAL = 30
 
-# Tuple to hold data needed for notification
-NotificationItem = namedtuple(  # noqa: PYI024
-    "NotificationItem", "hnotify huser name plc_datatype callback"
-)
+
+def _symbol_error(error):
+    """Distinguish local size/decoding failures from a lost ADS route."""
+    return (
+        getattr(error, "err_code", None) in _SYMBOL_ERRORS
+        or isinstance(error, UnicodeError)
+        or (isinstance(error, RuntimeError) and str(error).startswith("Insufficient data"))
+    )
+
+
+@dataclass(eq=False)
+class Subscription:
+    """Keep the request alive independently of a PLC's temporary handles."""
+
+    name: str
+    datatype: type
+    callback: Callable[[Any], None]
+    handles: tuple[int, int] | None = None
+    token: object | None = None
+    invalid: bool = False
+    last: Any = None
+    failed: bool = False
 
 
 class AdsHub:
-    """Representation of an ADS connection."""
+    """Serialize blocking pyads operations in executor threads."""
 
-    def __init__(self, ads_client, hass=None):
-        """Initialize the ADS hub."""
+    def __init__(self, ads_client, hass):
         self._client = ads_client
         self._hass = hass
-        self._connected = False
-        self._connection_callbacks: list[Callable[[bool], None]] = []
-        self._reconnect_task = None
-        self._retry_count = 0
-        self._unavailable_logged = False
-
-        # All ADS devices are registered here
-        self._devices = []
-        self._notification_items = {}
         self._lock = threading.Lock()
-
-        # Try initial connection
-        try:
-            self._client.open()
-            self._connected = True
-            _LOGGER.info("Successfully connected to ADS device")
-        except pyads.ADSError as err:
-            _LOGGER.error("Failed to connect to ADS device: %s", err)
-            self._connected = False
-            if hass:
-                # Schedule reconnection attempts
-                self._schedule_reconnect()
+        self._subscriptions: set[Subscription] = set()
+        self._listeners: set[Callable[[], None]] = set()
+        self._connected = False
+        self._session = 0
+        self._stopped = False
+        self._cancel_timer = None
+        self._failures = 0
+        self._next_verify = 0.0
+        self._checks = self._recoveries = self._registrations = 0
+        self._invalidations = 0
+        self._last_state = self._last_error = None
 
     @property
     def connected(self) -> bool:
-        """Return True if connected to ADS device."""
-        return self._connected
+        return self._connected and not self._stopped
 
-    def add_connection_callback(self, callback: Callable[[bool], None]) -> None:
-        """Add a callback to be called when connection state changes."""
-        self._connection_callbacks.append(callback)
+    def add_connection_callback(self, callback):
+        """Called only on the HA event loop."""
+        self._listeners.add(callback)
 
-    def remove_connection_callback(self, callback: Callable[[bool], None]) -> None:
-        """Remove a connection state callback."""
-        if callback in self._connection_callbacks:
-            self._connection_callbacks.remove(callback)
+    def remove_connection_callback(self, callback):
+        self._listeners.discard(callback)
 
-    def _notify_connection_state(self, connected: bool) -> None:
-        """Notify all callbacks of connection state change."""
-        for callback in self._connection_callbacks:
+    def _notify(self):
+        for callback in tuple(self._listeners):
             try:
-                callback(connected)
+                callback()
             except Exception:
-                _LOGGER.exception("Error calling connection callback")
+                _LOGGER.exception("ADS availability update failed")
 
-    def _schedule_reconnect(self) -> None:
-        """Schedule a reconnection attempt."""
-        if not self._hass or self._reconnect_task:
+    def _set_connected(self, connected):
+        if self._connected != connected:
+            self._session += 1
+            self._connected = connected
+            self._hass.loop.call_soon_threadsafe(self._notify)
+
+    def start(self):
+        """Schedule one check at a time, including during retries."""
+        from homeassistant.helpers.event import async_call_later
+
+        if self._stopped or self._cancel_timer is not None:
             return
 
-        # Get retry interval with exponential backoff
-        retry_index = min(self._retry_count, len(CONNECTION_RETRY_INTERVAL) - 1)
-        retry_interval = CONNECTION_RETRY_INTERVAL[retry_index]
+        async def check(_now):
+            self._cancel_timer = None
+            try:
+                await self._hass.async_add_executor_job(self.check_connection)
+            finally:
+                if not self._stopped:
+                    self.start()
 
-        _LOGGER.debug("Scheduling reconnection in %s seconds", retry_interval)
+        delay = HEALTH_INTERVAL
+        if self._failures:
+            index = min(self._failures, len(CONNECTION_RETRY_INTERVAL)) - 1
+            delay = CONNECTION_RETRY_INTERVAL[index]
+        self._cancel_timer = async_call_later(self._hass, delay, check)
 
-        async def reconnect_async():
-            """Reconnect to ADS device."""
-            await asyncio.sleep(retry_interval)
-            self._reconnect_task = None
-            await self._hass.async_add_executor_job(self._try_reconnect)
+    async def async_stop(self, *_):
+        """Stop the timer before waiting for a running executor operation."""
+        self._stopped = True
+        if self._cancel_timer:
+            self._cancel_timer()
+            self._cancel_timer = None
+        await self._hass.async_add_executor_job(self.shutdown)
 
-        def _create_task():
-            """Create the reconnect task on the event loop."""
-            self._reconnect_task = self._hass.async_create_task(reconnect_async())
-
-        self._hass.loop.call_soon_threadsafe(_create_task)
-
-    def _try_reconnect(self) -> None:
-        """Try to reconnect to ADS device."""
+    def _open(self):
         try:
-            if not self._connected:
-                self._client.open()
-                # Test connection by reading state
-                self._client.read_state()
-                self._connected = True
-                self._retry_count = 0
-                _LOGGER.info("Reconnected to ADS device")
-                if self._unavailable_logged:
-                    _LOGGER.info("ADS device is back online")
-                    self._unavailable_logged = False
-                self._notify_connection_state(True)
-        except pyads.ADSError as err:
-            _LOGGER.debug("Reconnection attempt failed: %s", err)
-            self._retry_count += 1
-            self._connected = False
-            if not self._unavailable_logged:
-                _LOGGER.info("ADS device is unavailable: %s", err)
-                self._unavailable_logged = True
-            # Schedule next reconnection attempt
-            if self._hass:
-                self._schedule_reconnect()
+            self._client.open()
+        except pyads.ADSError:
+            # pyads 3.4.0 opens a local port before adding the Linux route.
+            # Its close() skips a partially opened connection on route failure.
+            if not self._client.is_open and getattr(self._client, "_port", None):
+                pyads.pyads_ex.adsPortCloseEx(self._client._port)
+                self._client._port = None
+            raise
 
     def check_connection(self) -> bool:
-        """Check if connection to ADS device is still alive."""
+        """Check PLC RUN even if no entity has changed since the last check."""
         with self._lock:
+            if self._stopped:
+                return False
+            self._checks += 1
+            self._last_state = None
             try:
-                self._client.read_state()
                 if not self._connected:
-                    self._connected = True
-                    self._retry_count = 0
-                    _LOGGER.info("ADS connection restored")
-                    if self._unavailable_logged:
-                        _LOGGER.info("ADS device is back online")
-                        self._unavailable_logged = False
-                    self._notify_connection_state(True)
-                return True
-            except pyads.ADSError as err:
-                if self._connected:
-                    _LOGGER.error("Lost connection to ADS device: %s", err)
-                    self._connected = False
-                    if not self._unavailable_logged:
-                        _LOGGER.info("ADS device is unavailable: %s", err)
-                        self._unavailable_logged = True
-                    self._notify_connection_state(False)
-                    if self._hass:
-                        self._schedule_reconnect()
+                    self._open()
+                state = self._client.read_state()
+                self._last_state = state[0] if state else None
+                if self._last_state != pyads.ADSSTATE_RUN:
+                    self._offline("PLC not in RUN")
+                    return False
+
+                verify = monotonic() >= self._next_verify
+                for sub in self._subscriptions:
+                    if self._stopped:
+                        return False
+                    if sub.invalid:
+                        self._invalidations += 1
+                        self._detach(sub)
+                    if sub.handles and verify:
+                        self._verify(sub)
+                    if not sub.handles:
+                        self._subscribe(sub)
+                if verify:
+                    self._next_verify = monotonic() + _VERIFY_INTERVAL
+            except (*_IO_ERRORS, RuntimeError) as err:
+                self._offline(err)
                 return False
 
-    def shutdown(self, *args, **kwargs):
-        """Shutdown ADS connection."""
-        _LOGGER.debug("Shutting down ADS")
+            if self._failures:
+                self._recoveries += 1
+                _LOGGER.info("ADS connection restored, refreshed PLC subscriptions")
+            self._failures = 0
+            self._set_connected(True)
+            return True
 
-        # Cancel reconnection task if scheduled
-        if self._reconnect_task:
-            self._reconnect_task.cancel()
-            self._reconnect_task = None
+    def _offline(self, error):
+        self._last_error = (
+            error
+            if isinstance(error, str)
+            else getattr(error, "err_code", type(error).__name__)
+        )
+        if not self._failures:
+            _LOGGER.warning("ADS unavailable (%s), will retry", error)
+        self._failures += 1
+        self._set_connected(False)
+        self._close()
 
-        for notification_item in self._notification_items.values():
-            _LOGGER.debug(
-                "Deleting device notification %d, %d",
-                notification_item.hnotify,
-                notification_item.huser,
-            )
-            try:
-                self._client.del_device_notification(
-                    notification_item.hnotify, notification_item.huser
-                )
-            except pyads.ADSError as err:
-                _LOGGER.error(err)
+    def _close(self):
+        if not self._client.is_open:
+            return
+        # Bound cleanup time if the PLC is no longer reachable.
+        try:
+            self._client.set_timeout(100)
+        except _IO_ERRORS:
+            _LOGGER.debug("Could not shorten ADS cleanup timeout")
+        for sub in self._subscriptions:
+            self._detach(sub)
         try:
             self._client.close()
-            self._connected = False
-        except pyads.ADSError as err:
-            _LOGGER.error(err)
+        except _IO_ERRORS as err:
+            _LOGGER.debug("ADS close failed: %s", err)
 
-    def register_device(self, device):
-        """Register a new device."""
-        self._devices.append(device)
+    def shutdown(self):
+        with self._lock:
+            self._stopped = True
+            self._connected = False
+            self._close()
+            self._subscriptions.clear()
 
     def write_by_name(self, name, value, plc_datatype):
-        """Write a value to the device."""
+        """Never queue or replay a command across a reconnect."""
+        session = self._session
+        if not self.connected:
+            return None
         with self._lock:
+            if not self.connected or self._session != session:
+                return None
             try:
-                if not self._connected:
-                    _LOGGER.error("Cannot write %s: not connected", name)
-                    return None
-                return self._client.write_by_name(name, value, plc_datatype)
-            except pyads.ADSError as err:
-                _LOGGER.error("Error writing %s: %s", name, err)
-                self._connected = False
-                if self._hass:
-                    self._schedule_reconnect()
+                self._client.write_by_name(name, value, plc_datatype)
+                return True  # pyads returns None even on success
+            except _IO_ERRORS as err:
+                if getattr(err, "err_code", None) in _SYMBOL_ERRORS:
+                    _LOGGER.error("Cannot write ADS symbol %s: %s", name, err)
+                else:
+                    self._offline(err)
                 return None
 
-    def read_by_name(self, name, plc_datatype):
-        """Read a value from the device."""
+    def add_device_notification(self, name, datatype, callback):
+        sub = Subscription(name, datatype, callback)
         with self._lock:
+            if not self._stopped:
+                self._subscriptions.add(sub)
+                if self.connected:
+                    try:
+                        self._subscribe(sub)
+                    except (*_IO_ERRORS, RuntimeError) as err:
+                        self._offline(err)
+        return sub
+
+    def remove_device_notification(self, sub):
+        with self._lock:
+            self._subscriptions.discard(sub)
+            self._detach(sub)
+
+    def _detach(self, sub):
+        handles, sub.handles = sub.handles, None
+        sub.token = sub.last = None
+        sub.invalid = False
+        if handles:
             try:
-                if not self._connected:
-                    _LOGGER.error("Cannot read %s: not connected", name)
-                    return None
-                return self._client.read_by_name(name, plc_datatype)
-            except pyads.ADSError as err:
-                _LOGGER.error("Error reading %s: %s", name, err)
-                self._connected = False
-                if self._hass:
-                    self._schedule_reconnect()
-                return None
+                self._client.del_device_notification(*handles)
+            except (*_IO_ERRORS, KeyError) as err:
+                _LOGGER.debug("Old ADS notification already gone: %s", err)
 
-    def add_device_notification(self, name, plc_datatype, callback):
-        """Add a notification to the ADS devices."""
-        attr = pyads.NotificationAttrib(ctypes.sizeof(plc_datatype))
-
-        with self._lock:
-            try:
-                if not self._connected:
-                    _LOGGER.error("Cannot add notification for %s: not connected", name)
-                    return
-                hnotify, huser = self._client.add_device_notification(
-                    name, attr, self._device_notification_callback
-                )
-            except pyads.ADSError as err:
-                _LOGGER.error("Error subscribing to %s: %s", name, err)
-                self._connected = False
-                if self._hass:
-                    self._schedule_reconnect()
-            else:
-                hnotify = int(hnotify)
-                self._notification_items[hnotify] = NotificationItem(
-                    hnotify, huser, name, plc_datatype, callback
-                )
-
-                _LOGGER.debug(
-                    "Added device notification %d for variable %s", hnotify, name
-                )
-
-    def _device_notification_callback(self, notification, name):
-        """Handle device notifications."""
-        contents = notification.contents
-        hnotify = int(contents.hNotification)
-        _LOGGER.debug("Received notification %d", hnotify)
-
-        # Get dynamically sized data array
-        data_size = contents.cbSampleSize
-        data_address = (
-            ctypes.addressof(contents)
-            + pyads.structs.SAdsNotificationHeader.data.offset
-        )
-        data = (ctypes.c_ubyte * data_size).from_address(data_address)
-
-        # Acquire notification item
-        with self._lock:
-            notification_item = self._notification_items.get(hnotify)
-
-        if not notification_item:
-            _LOGGER.error("Unknown device notification handle: %d", hnotify)
-            return
-
-        # Data parsing based on PLC data type
-        plc_datatype = notification_item.plc_datatype
-        unpack_formats = {
-            pyads.PLCTYPE_BYTE: "<b",
-            pyads.PLCTYPE_INT: "<h",
-            pyads.PLCTYPE_UINT: "<H",
-            pyads.PLCTYPE_SINT: "<b",
-            pyads.PLCTYPE_USINT: "<B",
-            pyads.PLCTYPE_DINT: "<i",
-            pyads.PLCTYPE_UDINT: "<I",
-            pyads.PLCTYPE_WORD: "<H",
-            pyads.PLCTYPE_DWORD: "<I",
-            pyads.PLCTYPE_LREAL: "<d",
-            pyads.PLCTYPE_REAL: "<f",
-            pyads.PLCTYPE_TOD: "<i",  # Treat as DINT
-            pyads.PLCTYPE_DATE: "<i",  # Treat as DINT
-            pyads.PLCTYPE_DT: "<i",  # Treat as DINT
-            pyads.PLCTYPE_TIME: "<i",  # Treat as DINT
-        }
-
-        if plc_datatype == pyads.PLCTYPE_BOOL:
-            value = bool(struct.unpack("<?", bytearray(data))[0])
-        elif plc_datatype == pyads.PLCTYPE_STRING:
-            value = (
-                bytearray(data).split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+    def _verify(self, sub):
+        """Catch missed notifications even if a quick PLC restart escaped the timer."""
+        previous = sub.last
+        try:
+            current = self._client.read_by_name(
+                sub.name, sub.datatype, handle=sub.handles[1]
             )
-        elif plc_datatype in unpack_formats:
-            value = struct.unpack(unpack_formats[plc_datatype], bytearray(data))[0]
+        except (*_IO_ERRORS, RuntimeError, UnicodeError) as err:
+            if not _symbol_error(err):
+                raise
         else:
-            value = bytearray(data)
-            _LOGGER.warning("No callback available for this datatype")
+            if current == previous or sub.last != previous:
+                return
+        self._invalidations += 1
+        self._detach(sub)
 
-        notification_item.callback(notification_item.name, value)
+    def _subscribe(self, sub):
+        token = sub.token = object()
+        size = ctypes.sizeof(sub.datatype)
+        if sub.datatype == pyads.PLCTYPE_STRING:
+            size = pyads.PLC_DEFAULT_STRING_SIZE + 1
+
+        # Do not let an initial read overwrite a newer push during registration.
+        received = 0
+
+        def deliver(value, snapshot=None):
+            # Handle numbers can be reused after a PLC restart.
+            if snapshot is not None and snapshot != received:
+                return
+            if not self._stopped and sub.token is token and not sub.invalid:
+                sub.last = value
+                sub.callback(value)
+
+        def receive(notification, _name):
+            nonlocal received
+            # Runs on an AdsLib thread. Never wait for the I/O lock here.
+            if sub.token is not token or self._stopped:
+                return
+            try:
+                length = notification.contents.cbSampleSize
+                if length == 0 or (
+                    length != size and sub.datatype != pyads.PLCTYPE_STRING
+                ):
+                    raise ValueError("Invalidated ADS notification")
+                _, _, value = self._client.parse_notification(
+                    notification, sub.datatype, timestamp_as_filetime=True
+                )
+            except (ValueError, struct.error):
+                if sub.token is token:
+                    sub.invalid = True
+                    self._hass.loop.call_soon_threadsafe(self._invalidate, sub, token)
+                return
+            received += 1
+            self._hass.loop.call_soon_threadsafe(deliver, value)
+
+        try:
+            sub.handles = self._client.add_device_notification(
+                sub.name, pyads.NotificationAttrib(size), receive
+            )
+            before_read = received
+            value = self._client.read_by_name(
+                sub.name, sub.datatype, handle=sub.handles[1]
+            )
+        except (*_IO_ERRORS, RuntimeError, UnicodeError) as err:
+            self._detach(sub)
+            if not _symbol_error(err):
+                raise
+            if not sub.failed:
+                _LOGGER.warning("Cannot subscribe to %s: %s, will retry", sub.name, err)
+            sub.failed = True
+            self._hass.loop.call_soon_threadsafe(sub.callback, None)
+            return
+        sub.failed = False
+        self._registrations += 1
+        self._hass.loop.call_soon_threadsafe(deliver, value, before_read)
+
+    @staticmethod
+    def _invalidate(sub, token):
+        if sub.token is token:
+            sub.callback(None)
+
+    def diagnostics(self):
+        """Return aggregate counters only, without names, values or addresses."""
+        with self._lock:
+            return {
+                "connected": self.connected,
+                "last_ads_state": self._last_state,
+                "last_failure": self._last_error,
+                "health_checks": self._checks,
+                "consecutive_failures": self._failures,
+                "recoveries": self._recoveries,
+                "subscriptions_requested": len(self._subscriptions),
+                "subscriptions_active": sum(
+                    1 for sub in self._subscriptions if sub.handles and not sub.invalid
+                ),
+                "registrations_total": self._registrations,
+                "invalidations": self._invalidations,
+            }

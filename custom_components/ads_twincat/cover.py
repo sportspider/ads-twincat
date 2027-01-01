@@ -182,6 +182,7 @@ class AdsCover(AdsEntity, CoverEntity):
 
     async def async_added_to_hass(self) -> None:
         """Register device notification."""
+        await super().async_added_to_hass()
         if self._ads_var is not None:
             await self.async_initialize_device(self._ads_var, pyads.PLCTYPE_BOOL)
 
@@ -233,7 +234,9 @@ class AdsCover(AdsEntity, CoverEntity):
 
     @property
     def available(self) -> bool:
-        """Return False if state has not been updated yet."""
+        """Require a running PLC, including for command-only covers."""
+        if not self._ads_hub.connected:
+            return False
         if self._ads_var is not None or self._ads_var_position is not None:
             return (
                 self._state_dict[STATE_KEY_STATE] is not None
