@@ -73,6 +73,15 @@ async def async_setup_entry(
         if name and ads_var:
             binary_sensors.append(AdsBinarySensor(ads_hub, name, ads_var, device_class))
     
+    configured = {item.get(CONF_ADS_VAR) for item in binary_sensor_configs}
+    for prefix, name in ads_hub.calibration_covers.items():
+        symbol = f"{prefix}_Calibrated"
+        if symbol not in configured:
+            sensor = AdsBinarySensor(ads_hub, f"Bazowanie {name}", symbol, None)
+            sensor._attr_device_class = None
+            sensor._attr_icon = "mdi:check-circle-outline"
+            binary_sensors.append(sensor)
+
     if binary_sensors:
         async_add_entities(binary_sensors)
 

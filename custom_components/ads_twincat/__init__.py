@@ -113,6 +113,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await ads_hub.async_stop()
         raise ConfigEntryNotReady(f"ADS device {net_id} unavailable or not in RUN")
 
+    await hass.async_add_executor_job(
+        ads_hub.discover_calibration, entry.options.get("entities", [])
+    )
+
     # Store hub in hass data
     hass.data[DATA_ADS] = ads_hub
 
@@ -139,7 +143,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         schema=SCHEMA_SERVICE_WRITE_DATA_BY_NAME,
     )
 
-    all_platforms = ["switch", "light", "sensor", "binary_sensor", "cover"]
+    all_platforms = ["switch", "light", "sensor", "binary_sensor", "cover", "button"]
     try:
         await hass.config_entries.async_forward_entry_setups(entry, all_platforms)
     except BaseException:
@@ -163,7 +167,7 @@ async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload an ADS config entry."""
     # Unload all platforms
-    all_platforms = ["switch", "light", "sensor", "binary_sensor", "cover"]
+    all_platforms = ["switch", "light", "sensor", "binary_sensor", "cover", "button"]
     unload_ok = await hass.config_entries.async_unload_platforms(entry, all_platforms)
 
     if unload_ok:

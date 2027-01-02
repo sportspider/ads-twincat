@@ -1,0 +1,18 @@
+# Opcjonalny przykład dla edytora YAML pojedynczej automatyzacji HA.
+# Sprawdź identyfikator przycisku i godzinę. Usuń initial_state po testach,
+# jeśli automatyzacja ma pozostać aktywna po restarcie.
+alias: Bazowanie żaluzji w sobotę
+initial_state: false
+triggers:
+  - trigger: time
+    at: "09:00:00"
+conditions:
+  - condition: time
+    weekday: [sat]
+  - condition: template
+    value_template: "{{ states('button.kalibruj_wszystkie_zaluzje') != 'unavailable' }}"
+actions:
+  - action: button.press
+    target:
+      entity_id: button.kalibruj_wszystkie_zaluzje
+mode: single

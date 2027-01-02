@@ -6,6 +6,7 @@ from collections.abc import Callable
 import ctypes
 from dataclasses import dataclass
 import logging
+import re
 import struct
 import threading
 from time import monotonic
@@ -49,6 +50,7 @@ class AdsHub:
     """Serialize blocking pyads operations in executor threads."""
 
     def __init__(self, ads_client, hass):
+        self.calibration_covers: dict[str, str] = {}
         self._client = ads_client
         self._hass = hass
         self._lock = threading.Lock()
@@ -201,6 +203,33 @@ class AdsHub:
             self._connected = False
             self._close()
             self._subscriptions.clear()
+
+    def discover_calibration(self, entities):
+        """Recognize the optional GVL_Blinds_Control extension without moving a blind."""
+        covers = {}
+        for config in entities:
+            if config.get("type") != "cover" or not config.get("name"):
+                continue
+            for key, value in config.items():
+                if not key.startswith("adsvar") or not isinstance(value, str):
+                    continue
+                match = re.fullmatch(
+                    r"GVL_Blinds_Control\.[bn]Blind([1-8])_(Open|Close|Stop|Current|Position)",
+                    value.strip(), re.IGNORECASE,
+                )
+                if match:
+                    prefix = f"GVL_Blinds_Control.bBlind{match[1]}"
+                    covers[prefix] = config["name"]
+                    break
+        if not covers:
+            return
+        with self._lock:
+            try:
+                self._client.read_by_name("GVL_Blinds_Control.bCalibrateAll", pyads.PLCTYPE_BOOL)
+            except (*_IO_ERRORS, RuntimeError, UnicodeError) as err:
+                _LOGGER.debug("Optional blind calibration unavailable: %s", err)
+                return
+        self.calibration_covers = covers
 
     def write_by_name(self, name, value, plc_datatype):
         """Never queue or replay a command across a reconnect."""
